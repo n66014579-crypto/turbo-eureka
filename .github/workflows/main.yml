@@ -1,0 +1,95 @@
+name: webauthn-related-origins-redirect-poc
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    # 26.6 and 26.5 (the only two Xcode minors available on macos-26/macos-latest) both hit the
+    # identical Swift/C++ span-interop compiler error below -- confirmed structural, not a 26.6-only
+    # regression, and macos-26 has no older Xcode major to fall back to. Trying macos-15's Xcode
+    # 16.x generation instead, which predates Swift's `Span` type -- see the comment on the build
+    # step below for why that should sidestep this exact failure.
+    runs-on: macos-15
+    timeout-minutes: 360
+    steps:
+      - name: Check out this repo (workflow + patch)
+        uses: actions/checkout@v6
+        with:
+          path: poc-repo
+
+      - name: Resize APFS container to reclaim full disk (if needed)
+        run: |
+          set -o pipefail
+          disk=$(diskutil info / | awk '/Device Node/ {print $NF}')
+          container=$(diskutil list "$disk" | awk '/Container/ {print $NF; exit}')
+          # On some runner images the container is already sized to the full physical disk,
+          # in which case resizeContainer correctly refuses with -69743 ("new size must be
+          # different than existing size") -- that's not a real failure, there's just nothing
+          # to reclaim, so don't let it fail the job.
+          sudo diskutil apfs resizeContainer "$container" 0 2>&1 | tee /tmp/log-00-resize.txt || echo "Resize no-op or unsupported on this runner image -- continuing." | tee -a /tmp/log-00-resize.txt
+          df -h / 2>&1 | tee -a /tmp/log-00-resize.txt
+
+      - name: Free additional disk space
+        run: |
+          set -o pipefail
+          sudo rm -rf /Users/runner/Library/Android "$ANDROID_HOME" /usr/local/share/android-sdk 2>&1 | tee /tmp/log-01-cleanup.txt || true
+          df -h / 2>&1 | tee -a /tmp/log-01-cleanup.txt
+
+      - name: Shallow clone WebKit
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/WebKit/WebKit.git webkit 2>&1 | tee /tmp/log-02-clone.txt
+          cd webkit && git log -1 2>&1 | tee -a /tmp/log-02-clone.txt
+
+      - name: Apply the PoC patch
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          git apply --verbose ../poc-repo/webauthn-related-origins-redirect.patch 2>&1 | tee /tmp/log-03-apply-patch.txt
+          git diff --stat 2>&1 | tee -a /tmp/log-03-apply-patch.txt
+
+      - name: Build WebKit (release, "Everything up to WebKit" scheme)
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          # NOT --only-webkit: that scheme builds only the WebKit project itself, skipping WTF as a
+          # prerequisite -- WebKit's own "Generate Unified Sources" script phase needs a script that
+          # only gets copied into the shared build-products dir by WTF's own build, so --only-webkit
+          # fails fresh with "can't open file .../usr/local/include/wtf/Scripts/generate-unified-source-bundles.py".
+          # "Everything up to WebKit" (an actual Xcode scheme, passed via --only=) builds WTF, bmalloc,
+          # JavaScriptCore, ANGLE, WebGPU, WebCore, WebInspectorUI, WebKitLegacy, and WebKit -- it does
+          # also end up building Source/ThirdParty/libwebrtc in practice (confirmed from a real run's
+          # log, despite no explicit Xcode project dependency on it anywhere in the tree -- likely an
+          # implicit-dependency resolution on its weakly-linked (-weak-lwebrtc) product reference), but
+          # on macos-26/macos-latest that wasn't itself the blocker: two different Xcode 26.x minors
+          # (26.5 and 26.6, the only two available there) both failed with an identical, pre-existing
+          # Swift/C++ interop compiler error in Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift
+          # (WebKit's own FIXME there cites an unresolved Apple radar, rdar://193716908, for exactly
+          # this issue) -- unrelated to this patch, and structural across that whole Xcode generation,
+          # not fixable from here. macos-15's older Xcode 16.x line predates Swift's `Span` type
+          # entirely, so this exact code path shouldn't be reachable the same way -- trying that next.
+          Tools/Scripts/build-webkit --release --only="Everything up to WebKit" 2>&1 | tee /tmp/log-04-build-webkit.txt
+
+      - name: Build API tests (release)
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          Tools/Scripts/build-api-tests --release 2>&1 | tee /tmp/log-05-build-api-tests.txt
+
+      - name: Run the new PoC test only
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          Tools/Scripts/run-api-tests --release --webkit-only --no-timeout "WebAuthnRelatedOriginsFetch.*" 2>&1 | tee /tmp/log-06-run-tests.txt
+          echo "---"
+          echo "If the line above starting \"[  FAILED  ]\" mentions RedirectToDifferentHostIsNotFollowed,"
+          echo "look for the VULNERABLE: message in this same log -- that is the proof."
+
+      - name: Upload diagnostic logs (always, even on failure)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-logs
+          path: /tmp/log-*.txt
+          if-no-files-found: warn
