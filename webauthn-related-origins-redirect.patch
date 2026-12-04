@@ -1,0 +1,76 @@
+diff --git a/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/WebAuthnRelatedOriginsFetch.mm b/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/WebAuthnRelatedOriginsFetch.mm
+index d346468ef3..4c026841ec 100644
+--- a/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/WebAuthnRelatedOriginsFetch.mm
++++ b/Tools/TestWebKitAPI/Tests/WebKit/WKWebView/WebAuthnRelatedOriginsFetch.mm
+@@ -108,6 +108,8 @@ static constexpr auto relyingPartyOrigin = "https://example.com"_s;
+ static constexpr auto relyingPartyIdentifier = "example.com"_s;
+ static constexpr auto wellKnownPath = "/.well-known/webauthn"_s;
+ static constexpr auto redirectTargetPath = "/redirected"_s;
++static constexpr auto crossHostRedirectTargetPath = "/cross-host-redirected"_s;
++static constexpr auto unrelatedAttackerHost = "https://totally-unrelated-attacker.example"_s;
+ 
+ static NSString *probePage()
+ {
+@@ -131,6 +133,7 @@ enum class WellKnownBehavior : uint8_t {
+     NotFound,
+     WrongContentType,
+     RedirectToHTTP,
++    RedirectToDifferentHostHTTPS,
+     NeverRespond,
+     Oversized,
+     HTTPAuthChallenge,
+@@ -147,6 +150,11 @@ static HTTPResponse wellKnownResponse(WellKnownBehavior behavior)
+         return { 200, { { "Content-Type"_s, "text/html"_s } }, makeString("{\"origins\":[\""_s, callerOrigin, "\"]}"_s) };
+     case WellKnownBehavior::RedirectToHTTP:
+         return { 301, { { "Location"_s, makeString("http://"_s, relyingPartyIdentifier, redirectTargetPath) } }, { } };
++    case WellKnownBehavior::RedirectToDifferentHostHTTPS:
++        // Same host constraint as RedirectToHTTP above, but the redirect target keeps HTTPS and
++        // instead moves to a completely unrelated host. isWellKnownRedirectAllowed() only checks
++        // url.protocolIs("https"), so unlike the HTTP case above, this redirect is currently followed.
++        return { 301, { { "Location"_s, makeString(unrelatedAttackerHost, crossHostRedirectTargetPath) } }, { } };
+     case WellKnownBehavior::Oversized: {
+         StringBuilder builder;
+         builder.append("{\"origins\":[\""_s, callerOrigin, "\""_s);
+@@ -189,6 +197,10 @@ static ProbeResult runProbe(WellKnownBehavior behavior, size_t maxTries, Relying
+         { "/"_s, { { { "Content-Type"_s, "text/html"_s } }, String { probePage() } } },
+         { wellKnownPath, wellKnownResponse(behavior) },
+         { redirectTargetPath, { 200, { { "Content-Type"_s, "application/json"_s } }, "{\"origins\":[]}"_s } },
++        // Reachable only if a cross-host HTTPS redirect is actually followed; lists the caller's
++        // origin so the whole ceremony would proceed (no SecurityError) if the redirect succeeds,
++        // the same observable signal ValidListIsAccepted above uses for a same-host response.
++        { crossHostRedirectTargetPath, { 200, { { "Content-Type"_s, "application/json"_s } }, makeString("{\"origins\":[\""_s, callerOrigin, "\"]}"_s) } },
+     }, HTTPServer::Protocol::HttpsProxy);
+ 
+     RetainPtr navigationDelegate = adoptNS([TestNavigationDelegate new]);
+@@ -268,6 +280,31 @@ TEST(WebAuthnRelatedOriginsFetch, InsecureRedirectIsNotFollowed)
+     EXPECT_EQ(result.requestsDuringCeremony, 1u);
+ }
+ 
++// isWellKnownRedirectAllowed() (Source/WebCore/Modules/webauthn/WellKnownOriginList.cpp) only checks
++// url.isValid() && url.protocolIs("https") before following a redirect from the RP's own
++// /.well-known/webauthn resource. It never checks that the redirect target stays on the RP's host
++// or registrable domain, unlike every other same-origin-style boundary in WebAuthn. The FIDO Related
++// Origins spec requires redirects to stay within the RP's registered domain. A real-world path to this:
++// an RP's CDN/edge subdomain is taken over or has an open redirect, the RP's own well-known resource
++// redirects there (as it's expected to, for e.g. load-balancing), and the attacker's content at the
++// far end of that redirect is accepted as if the RP itself had vouched for it -- letting the attacker
++// list any origin (e.g. their own) as "related" to the RP and use WebAuthn credentials bound to the RP
++// from that unrelated origin.
++//
++// This test is written exactly like InsecureRedirectIsNotFollowed above (same shape, same assertions)
++// but for a same-scheme, different-host redirect instead of a different-scheme, same-host one. If the
++// host/domain check were present, this would pass for the same reason InsecureRedirectIsNotFollowed
++// passes today. Today it fails: the redirect is followed (requestsDuringCeremony becomes 2, not 1) and
++// the ceremony does not reject with SecurityError the way the HTTP-downgrade case correctly does.
++TEST(WebAuthnRelatedOriginsFetch, RedirectToDifferentHostIsNotFollowed)
++{
++    auto result = runProbe(WellKnownBehavior::RedirectToDifferentHostHTTPS, 100);
++    EXPECT_EQ(result.requestsDuringCeremony, 1u) << "VULNERABLE: isWellKnownRedirectAllowed() followed an HTTPS redirect to a completely unrelated host (" << unrelatedAttackerHost.characters() << ") instead of rejecting it the way it already rejects a same-host HTTP downgrade.";
++    EXPECT_TRUE(result.outcomeArrived) << "VULNERABLE (likely): the ceremony did not fail fast with SecurityError -- it may instead be proceeding as if the attacker-controlled host's related-origins list were authoritative for the RP.";
++    if (result.outcomeArrived)
++        EXPECT_TRUE(result.outcome == "SecurityError"_s) << "VULNERABLE: the ceremony resolved as \"" << result.outcome.ascii().data() << "\" instead of rejecting with SecurityError; the attacker-controlled host at the far end of the cross-host redirect was accepted as authoritative for relying party \"" << relyingPartyIdentifier.characters() << "\".";
++}
++
+ TEST(WebAuthnRelatedOriginsFetch, UnresponsiveRelyingPartyTimesOut)
+ {
+     auto result = runProbe(WellKnownBehavior::NeverRespond, 200);
